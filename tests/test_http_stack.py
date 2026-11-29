@@ -233,6 +233,47 @@ class HttpStackTests(unittest.TestCase):
             for bid in rec["sent_ids"]:
                 self.assertTrue(by_id[bid]["rounds"][0]["caught"])
 
+    def test_pause_keeps_capacity_and_web_reports_occupancy(self):
+        # 慢抓包端 + 小容量：暂停期间容量口径 = 排队 + 处理中，永不超限；
+        # 满员新镜像立即丢弃且按编号可查“镜像队列满”，业务转发照常。
+        with Stack(capacity=3, capture_delay_ms=25) as st:
+            port = 41013
+            rnd = st.start_round(port)
+            st.pause(True)
+            rec = st.send(count=18, payload_bytes=16, gap_ms=1.0)
+            self.assertTrue(wait_for(lambda: st.business_received() >= 18))
+            self.assertTrue(wait_for(lambda: st.sink_received() >= 18))
+
+            def occupancy_ok():
+                s = st.state()
+                return (s and s["queue_depth"] <= s["queue_capacity"]
+                        and s["queue_queued"] + s["queue_inflight"]
+                        == s["queue_depth"])
+
+            self.assertTrue(wait_for(occupancy_ok), "网页容量口径不一致")
+            # 暂停期间持续轮询，占用始终不超过容量。
+            for _ in range(5):
+                s = st.state()
+                self.assertLessEqual(s["queue_depth"], s["queue_capacity"])
+                self.assertEqual(s["queue_queued"] + s["queue_inflight"],
+                                 s["queue_depth"])
+                time.sleep(0.05)
+
+            st.pause(False)
+            self.assertTrue(wait_for(
+                lambda: st.state()["queue_depth"] == 0, timeout=10))
+            st.start_round(port)
+            detail = st.round_detail(rnd["round_id"])
+            self.assertEqual(detail["business_received"], 18)
+            self.assertEqual(detail["caught"], 3)
+            self.assertEqual(
+                detail["missed_by_reason"]["queue_full"], 15)
+            lookup = st.lookup(rec["generated_ids"])
+            for item in lookup["items"]:
+                entry = item["rounds"][0]
+                if not entry["caught"]:
+                    self.assertEqual(entry["reason"], "queue_full")
+
 
 if __name__ == "__main__":
     unittest.main()

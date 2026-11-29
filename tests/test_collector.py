@@ -38,6 +38,46 @@ class QueueTests(unittest.TestCase):
                    seq=0, payload_len=1, enqueued_at=time.time())
         self.assertFalse(q.offer(m))
 
+    def test_inflight_copies_keep_holding_capacity(self):
+        # 已出队未记下的副本仍占容量：处理慢/暂停都不会让占用超限。
+        q = MirrorQueue(capacity=2)
+        q.open_round(1)
+        from app.collector import Mirror
+        m = lambda i: Mirror(round_id=1, business_id=i, sample_id=1,
+                             seq=i, payload_len=1, enqueued_at=time.time())
+        self.assertTrue(q.offer(m(1)))
+        self.assertTrue(q.offer(m(2)))
+        batch = q.pop_round(1, 1)
+        self.assertEqual(len(batch), 1)
+        # 出队一份后，桶内 1 + 在途 1 = 2，容量仍打满。
+        self.assertEqual(q.queued_depth(1), 1)
+        self.assertEqual(q.inflight_depth(1), 1)
+        self.assertEqual(q.depth(1), 2)
+        self.assertFalse(q.offer(m(3)), "在途副本未计入容量导致超限")
+        # 提交结算后在途占用释放，新副本才能入队。
+        q.release_inflight(1, batch)
+        self.assertEqual(q.inflight_depth(1), 0)
+        self.assertEqual(q.depth(1), 1)
+        self.assertTrue(q.offer(m(3)))
+
+    def test_pause_push_front_never_exceeds_capacity(self):
+        # 暂停把在途副本放回队首：只是状态迁移，总占用不变。
+        q = MirrorQueue(capacity=1)
+        q.open_round(1)
+        from app.collector import Mirror
+        m = Mirror(round_id=1, business_id=1, sample_id=1, seq=0,
+                   payload_len=1, enqueued_at=time.time())
+        self.assertTrue(q.offer(m))
+        batch = q.pop_round(1, 1)
+        self.assertEqual(q.depth(1), 1)
+        q.push_front(1, batch)
+        self.assertEqual(q.queued_depth(1), 1)
+        self.assertEqual(q.inflight_depth(1), 0)
+        self.assertEqual(q.depth(1), 1, "暂停放回后占用超过容量")
+        self.assertFalse(q.offer(Mirror(
+            round_id=1, business_id=2, sample_id=1, seq=1, payload_len=1,
+            enqueued_at=time.time())))
+
 
 class HubTests(unittest.TestCase):
     def test_queue_full_drops_copies_and_counts_reason(self):
@@ -75,6 +115,87 @@ class HubTests(unittest.TestCase):
         while hub.worker_step():
             pass
         self.assertEqual(len(hub.caught_ids(rnd.id)), 5)
+
+    def test_inflight_occupancy_blocks_new_offers_while_processing(self):
+        # 慢抓包端：出队未记下期间，容量被在途副本占住，新副本立即丢弃，
+        # 任何时刻已收下未记下的副本数都不超过容量（不再出现 2/1）。
+        hub = CaptureHub(capacity=1, batch_size=1)
+        rnd = hub.start_round(40000)
+        push(hub, rnd, 1, 1)
+        inflight = hub.queue.pop_round(rnd.id, 1)
+        self.assertEqual(hub.queue_depth(), 1)
+        # 第二份副本到达：业务照常登记，镜像因容量被在途占满而丢弃。
+        hub.record_business(round_token=rnd.token, source_port=40000,
+                            business_id=2, sample_id=1, seq=1, payload_len=8)
+        self.assertEqual(hub.accept_mirror(
+            round_token=rnd.token, source_port=40000, business_id=2,
+            sample_id=1, seq=1, payload_len=8), "full")
+        self.assertEqual(hub.queue_depth(), 1)
+        # 暂停再放回：占用仍然不超过容量。
+        hub.set_paused(True)
+        hub.queue.push_front(rnd.id, inflight)
+        self.assertEqual(hub.queue_depth(), 1)
+        # 恢复后按入队顺序只记下第一份；第二份按编号可查“镜像队列满”。
+        hub.set_paused(False)
+        while hub.worker_step():
+            pass
+        self.assertEqual(hub.caught_ids(rnd.id), {1})
+        entry = hub.lookup_many([2])[2]["rounds"][0]
+        self.assertFalse(entry["caught"])
+        self.assertEqual(entry["reason"], "queue_full")
+
+    def test_slow_worker_never_overruns_capacity_under_bursts(self):
+        # 并发突发 + 慢处理：全程占用 <= 容量，守恒且满员即丢。
+        hub = CaptureHub(capacity=4, batch_size=1, capture_delay_ms=2)
+        rnd = hub.start_round(40000)
+        hub.start_worker()
+        try:
+            def producer():
+                push(hub, rnd, 1, 60)
+
+            t = threading.Thread(target=producer)
+            t.start()
+            t.join()
+            self.assertTrue(hub.wait_until(
+                lambda: len(rnd.dropped_full) > 0, timeout=2.0))
+        finally:
+            hub.stop_worker()
+        r = hub.round_by_id(rnd.id)
+        # 已收下未记下 = 桶内 + 在途，任何时刻都受容量约束。
+        self.assertLessEqual(hub.queue_depth(), 4)
+        self.assertEqual(hub.queue.queued_depth(rnd.id)
+                         + hub.queue.inflight_depth(rnd.id),
+                         hub.queue_depth())
+        # 守恒：镜像投递总数 = 入队成功（已抓 + 仍未记下）+ 满员丢弃。
+        self.assertEqual(r.offered,
+                         len(r.caught) + hub.queue_depth()
+                         + len(r.dropped_full))
+        # 容量只有 4，60 份突发必然有副本因满员被丢弃。
+        self.assertGreater(len(r.dropped_full), 0)
+
+    def test_seal_distinguishes_inflight_from_queued_leftovers(self):
+        # 封存时区分：仍在桶内的副本 vs 已出队正在处理的副本。
+        hub = CaptureHub(capacity=16, batch_size=1)
+        rnd = hub.start_round(40000)
+        push(hub, rnd, 1, 4)
+        inflight = hub.queue.pop_round(rnd.id, 1)  # 1 份处理中
+        self.assertEqual(len(inflight), 1)
+        inflight_id = inflight[0].business_id
+        hub.start_round(40000)  # 封存旧轮
+        detail = hub.round_detail(rnd.id)
+        self.assertEqual(detail["leftover"], 3)
+        self.assertEqual(detail["inflight"], 1)
+        reasons = detail["missed_by_reason"]
+        self.assertEqual(reasons["leftover_in_queue"], 3)
+        self.assertEqual(reasons["inflight_not_recorded"], 1)
+        self.assertEqual(reasons["queue_full"], 0)
+        # 迟到提交：不改封存快照，计 hub 级在途旧副本。
+        frozen = dict(detail)
+        hub.apply_catches(inflight)
+        self.assertEqual(hub.round_detail(rnd.id), frozen)
+        self.assertEqual(hub.snapshot()["late_copy_drops"], 1)
+        entry = hub.lookup_many([inflight_id])[inflight_id]["rounds"][0]
+        self.assertEqual(entry["reason"], "inflight_not_recorded")
 
     def test_seal_counts_matched_but_unrecorded_as_missed(self):
         hub = CaptureHub(capacity=16, batch_size=1)

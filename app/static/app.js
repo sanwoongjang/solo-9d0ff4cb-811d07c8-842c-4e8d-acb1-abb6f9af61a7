@@ -9,6 +9,7 @@ let lookupRows = [];
 const REASON_TEXT = {
   queue_full: "镜像队列满",
   leftover_in_queue: "封存时仍在队列",
+  inflight_not_recorded: "封存时正在处理",
   sealed_not_recorded: "封存时未记下",
   pending: "待抓包端读取",
 };
@@ -272,10 +273,17 @@ function renderRounds(s) {
   const cards = $("round-summary");
   cards.innerHTML = "";
   const cur = (s.rounds || []).find((r) => r.id === s.current_round);
+  // 容量口径：已收下未记下的副本都占容量 = 桶内排队 + 出队处理中。
+  const queued = s.queue_queued ?? 0;
+  const inflight = s.queue_inflight ?? 0;
+  const queueText = s.current_round
+    ? `${s.queue_depth} / ${s.queue_capacity}` +
+      `（排队 ${queued} · 处理中 ${inflight}）`
+    : "- / -";
   const cardData = [
     ["当前轮", cur ? `R${cur.id}` : "未开轮"],
     ["源端口", cur ? cur.source_port : "-"],
-    ["镜像队列", `${s.queue_depth} / ${s.queue_capacity}`],
+    ["镜像队列占用", queueText],
     ["在途旧副本丢弃", s.late_copy_drops],
     ["未知令牌副本", s.unknown_mirror_drops],
     ["业务转发", (s.console && s.console.business)
@@ -306,6 +314,7 @@ function renderRounds(s) {
       <td class="num">${r.caught}</td>
       <td class="num">${r.dropped_full}</td>
       <td class="num">${r.leftover}</td>
+      <td class="num">${r.inflight ?? 0}</td>
       <td class="num">${missedCell}</td>
       <td class="num">${lateAfter}</td>`;
     tr.style.cursor = "pointer";

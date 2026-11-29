@@ -27,11 +27,12 @@
       <button type="submit" class="primary">开新一轮并封存旧轮</button>
       <button type="button" id="seal-btn">仅封存当前轮</button>
     </form>
-    <p class="hint">「开新一轮」会立即封存上一轮：旧轮已匹配但尚未记下的副本一律计为漏抓；旧轮在途副本不会改动封存结果，也不会占用新队列。</p>
+    <p class="hint">「开新一轮」会立即封存上一轮：旧轮已匹配但尚未记下的副本一律计为漏抓；旧轮在途副本不会改动封存结果，也不会占用新队列。开新轮不必等旧副本处理完。</p>
     <div class="row">
       <button type="button" id="pause-btn">暂停抓包端读包</button>
       <span id="pause-state" class="badge">读包中</span>
     </div>
+    <p class="hint">暂停只停抓包端读包：已收下的副本（含出队处理中的）继续占本轮容量，业务转发与镜像接收照常，队列满时新副本立即丢弃；恢复后按入队顺序继续记下。</p>
   </section>
 
   <section class="panel">
@@ -72,11 +73,12 @@
     <div class="table-wrap"><table id="round-table">
       <thead><tr>
         <th>轮次</th><th>源端口</th><th>状态</th><th>业务收到</th><th>抓到</th>
-        <th>队列满丢弃</th><th>封存清出</th><th>漏抓</th><th>封存后在途</th>
+        <th>队列满丢弃</th><th>封存清出（队列内）</th><th>封存时处理中</th>
+        <th>漏抓</th><th>封存后在途</th>
       </tr></thead>
       <tbody></tbody>
     </table></div>
-    <p class="hint">漏抓 = 业务已收到、抓包没记下。原因分三类：队列满、封存时仍在队列、封存时业务已匹配但未记下。</p>
+    <p class="hint">漏抓 = 业务已收到、抓包没记下。原因分四类：队列满、封存时仍在队列、封存时正在处理（已出队未记下）、封存时业务已匹配但未记下。镜像队列占用 = 排队 + 处理中，暂停期间不释放。</p>
   </section>
 
   <section class="panel">

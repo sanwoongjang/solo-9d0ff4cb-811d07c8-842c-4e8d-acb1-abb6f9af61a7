@@ -141,6 +141,47 @@ class RealUdpFlowTests(unittest.TestCase):
             self.assertEqual(detail["missed_total"], 0)
             self.assertTrue(set(rec["sent_ids"]).issubset(h.sink.ids()))
 
+    def test_pause_resume_capacity_never_overruns_over_real_udp(self):
+        # 小容量 + 慢抓包端：暂停期间突发把容量占满，新镜像立即丢弃；
+        # 全程“桶内 + 处理中”不超过容量，业务转发不受影响，恢复后 FIFO。
+        with ConsoleHarness(capacity=3, capture_delay_ms=20) as h:
+            rnd = h.hub.start_round(41007)
+            h.hub.set_paused(True)
+            rec = h.sender.send(round_token=rnd.token, source_port=41007,
+                                count=15, payload_bytes=16, gap_ms=1.0)
+            self.assertTrue(h.wait_receipts(15))
+            self.assertTrue(h.hub.wait_until(
+                lambda: h.hub.queue_depth() == 3, timeout=3.0))
+            snap = h.hub.snapshot()
+            self.assertEqual(snap["queue_depth"], 3)
+            self.assertEqual(snap["queue_queued"] + snap["queue_inflight"], 3)
+            self.assertLessEqual(snap["queue_depth"], snap["queue_capacity"])
+            # 业务转发仍然全部到达落地端。
+            self.assertTrue(h.hub.wait_until(
+                lambda: set(rec["sent_ids"]).issubset(h.sink.ids()),
+                timeout=5.0))
+            # 恢复后抓包端按入队顺序把桶内副本记下；被丢的副本可查队列满。
+            h.hub.set_paused(False)
+            self.assertTrue(h.hub.wait_until(
+                lambda: len(h.hub.caught_ids(rnd.id)) >= 3, timeout=5.0))
+            self.assertTrue(h.hub.wait_until(
+                lambda: h.hub.queue_depth() == 0, timeout=5.0))
+            h.hub.start_round(41007)
+            detail = h.hub.round_detail(rnd.id)
+            self.assertEqual(detail["caught"], 3)
+            self.assertEqual(detail["business_received"], 15)
+            self.assertEqual(detail["missed_total"], 12)
+            self.assertEqual(
+                detail["missed_by_reason"]["queue_full"], 12)
+            lookup = h.hub.lookup_many(rec["generated_ids"])
+            for bid in rec["sent_ids"]:
+                entry = lookup[bid]["rounds"][0]
+                if entry["caught"]:
+                    continue
+                self.assertEqual(entry["reason"], "queue_full")
+            # 全程没有在途旧副本（暂停期间没有发生封存）。
+            self.assertEqual(h.hub.snapshot()["late_copy_drops"], 0)
+
     def test_telemetry_loss_vs_capture_miss_are_distinguishable(self):
         with ConsoleHarness(capacity=64) as h:
             rnd = h.hub.start_round(41003)

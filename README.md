@@ -46,23 +46,32 @@ docker compose up --build
 * 业务线程先 `sendto` 转发，再 `record_business` 登记，二者都在业务 socket
   线程里完成，不等待抓包侧。
 * 镜像端口是独立 socket + 独立线程；`accept_mirror` 只做一次有界 `append`。
+  **容量口径 = 桶内排队 + 已出队尚未记下的在途副本**：副本从入队到记下
+  （或丢弃/清出）前始终占用本轮容量，慢处理、暂停都不会让占用超限。
   桶满 → 丢弃副本、给该编号记 `dropped_full`、返回 `full`，调用方立刻返回。
-* 抓包线程 `worker_step` 从队首取一批、可在 `CAPTURE_DELAY_MS` 后提交；
-  暂停时一步也不取（已出队未提交的会放回队首）。
+* 抓包线程 `worker_step` 出队时把副本转入在途（占用不释放），可在
+  `CAPTURE_DELAY_MS` 后提交并释放在途占用；暂停时一步也不取，已出队未
+  提交的会原样放回队首（在途转回桶内，总占用不变）。恢复后按入队顺序
+  继续记下。
 
 ### 轮次与封存
 
 * 每轮有 32 位随机令牌，写进报文头；业务收包/镜像副本按令牌归属轮次，
   不依赖到达顺序。未知令牌只做业务登记/丢弃副本。
 * 「开新一轮」= 封存旧轮 + 开新轮，在 hub 同一把锁内完成：
-  1. 旧轮队列中尚未取走的副本全部清出（`leftover`，计入漏抓）；
+  1. 旧轮队列中尚未取走的副本全部清出（`leftover`，计入漏抓）；已出队、
+     抓包线程正在处理的副本保留在途状态（`inflight`），等其迟到提交时
+     按在途旧副本拒绝；
   2. 旧轮「业务已收到但抓包未记下」的编号一律计入漏抓，并按
-     `queue_full` / `leftover_in_queue` / `sealed_not_recorded` 归因；
+     `queue_full` / `leftover_in_queue` / `inflight_not_recorded` /
+     `sealed_not_recorded` 归因；
   3. 冻结快照（`frozen`），此后只读。
-* 封存后到达的**在途旧副本**（已出队、提交晚于封存）提交时被拒绝，计入
-  hub 级 `late_copy_drops`：不改动冻结快照，也不会进入新轮队列（队列按轮
-  分桶，旧桶已清空）。封存后到达旧轮的业务报文仍转发，但只计入
-  `late_business_by_round`。
+* 开新轮不必等旧副本处理完：新轮桶与在途列表按轮次独立，旧副本不占新轮
+  容量。封存后到达的**在途旧副本**（已出队、提交晚于封存）提交时被拒绝，
+  计入 hub 级 `late_copy_drops`：不改动冻结快照，也不会进入新轮队列。
+  封存后到达旧轮的业务报文仍转发，但只计入 `late_business_by_round`。
+* 暂停期间已收下的副本（桶内 + 在途）继续占容量，业务转发与镜像接收
+  照常；容量满时新到镜像副本立即丢弃，按编号可查「镜像队列满」。
 
 ### 对照口径
 
@@ -70,7 +79,8 @@ docker compose up --build
 
 * `receipt`：业务侧是否收到、哪个轮次、源端口是否相符；
 * `rounds[]`：各轮的抓包结论 —— `caught` / `queue_full` /
-  `leftover_in_queue` / `sealed_not_recorded` / `pending`。
+  `leftover_in_queue` / `inflight_not_recorded` /
+  `sealed_not_recorded` / `pending`。
 
 由此：`receipt == null` → 遥测丢包；`receipt != null` 且本轮 `caught=false`
 → 漏抓（并给出原因）。
@@ -88,12 +98,13 @@ docker compose --profile test run --rm tests
 
 测试分三层，全部走真实 UDP/HTTP：
 
-* `tests/test_collector.py`：队列满只丢副本、暂停/恢复、封存结算、在途旧
-  副本、源端口过滤、并发换轮守恒；
+* `tests/test_collector.py`：队列满只丢副本、在途副本占容量、暂停放回不
+  超限、暂停/恢复、封存结算（区分队列内/处理中）、在途旧副本、源端口
+  过滤、并发换轮守恒、慢处理突发守恒；
 * `tests/test_e2e_udp.py`：进程内真实 UDP（业务/镜像/转发）+ 内置收发端，
-  覆盖队列满、暂停、遥测丢包 vs 漏抓、换轮；
+  覆盖队列满、暂停容量口径、遥测丢包 vs 漏抓、换轮；
 * `tests/test_http_stack.py`：起 console 与 agent 两个进程，全部经网页
-  HTTP API 操作，验证值班员的实际使用路径。
+  HTTP API 操作，验证值班员的实际使用路径（含暂停期间网页占用口径）。
 
 ## 余项
 
@@ -101,5 +112,6 @@ docker compose --profile test run --rm tests
 * 鉴权、多值班员并发操作未做（取父锁串行化，但无用户体系）；
 * UDP 本身无重传，样例发送用固定间隔；高突发下内核收包缓冲仍可能丢，
   这属于链路丢包，不计入本台的「漏抓」口径；
-* 本机环境无 Docker，`docker compose` 配置已按 compose v2 写好但未实际
-  `up` 验证；进程级全栈测试（两个进程、真实 UDP/HTTP）已通过。
+* 当前开发环境无 Docker 守护进程，`docker compose` 配置已按 compose v2
+  写好并通过 YAML 校验，但未实际 `up`；等价的两进程全栈（console +
+  agent、真实 UDP/HTTP）演练与全部自动化测试均已通过。

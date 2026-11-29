@@ -31,17 +31,22 @@
 ========
 * 每个轮次有 32 位随机令牌，写进报文头；业务收包与镜像副本按令牌归属
   轮次，不依赖到达顺序。未知令牌的镜像副本直接丢弃并计数。
-* ``accept_mirror`` 只做一次有界入队。桶满时丢弃副本、给该报文编号记
-  ``dropped_full`` 并返回 ``full``；业务侧完全不经过这个队列。
-* ``worker_step`` 先从队列出队，再（可选模拟处理耗时后）在锁内记下。
-  若出队后旧轮被封存，这些「在途旧副本」提交时被拒绝，计入
-  ``late_copy_drops``：不改动已冻结的封存快照，也不进入新轮队列。
-* 封存旧轮时：旧轮队列里尚未取走的副本全部清出；业务已收到、抓包未记下
-  的编号一律计为漏抓，按 queue_full / leftover_in_queue /
-  sealed_not_recorded 归因；随后冻结快照，此后只读。
+* ``accept_mirror`` 只做一次有界入队。**容量口径 = 桶内排队 + 已出队但
+  尚未记下的在途副本**：副本从入队到被记下（或被丢弃/清出）前始终占用
+  本轮容量，慢处理、暂停都不会让占用超过容量。桶满时丢弃副本、给该报文
+  编号记 ``dropped_full`` 并返回 ``full``；业务侧完全不经过这个队列。
+* ``worker_step`` 先从队列出队（转入在途），再（可选模拟处理耗时后）在
+  锁内记下并释放在途占用。处理期间若被暂停，副本原样放回队首，总占用
+  不变；若发生封存，提交时按在途旧副本拒绝。
+* 封存旧轮时：旧轮队列里尚未取走的副本全部清出（``leftover``），已出队
+  正在处理的副本保留在途状态、单独记为 ``inflight``；业务已收到、抓包
+  未记下的编号一律计为漏抓，按 queue_full / leftover_in_queue /
+  inflight_not_recorded / sealed_not_recorded 归因；随后冻结快照，只读。
 * 封存后到达旧轮的报文不再影响该轮：镜像副本按在途旧副本拒绝，业务报文
   仍会转发、仍会登记，但只计入 hub 级 ``late_business_by_round``。
-* 暂停只让抓包线程停止读包；业务收包、转发、镜像入队照常。
+* 暂停只让抓包线程停止读包；已收下的副本保留在桶内/在途，容量不释放，
+  业务收包、转发照常；恢复后按入队顺序继续记下。开新轮不必等旧副本处理
+  完，迟到的在途旧副本不能改动封存快照，也不会占用新轮容量。
 """
 from __future__ import annotations
 
@@ -97,7 +102,12 @@ class CatchRecord:
 
 
 class MirrorQueue:
-    """按轮次分桶的有界镜像队列。offer 永不阻塞。"""
+    """按轮次分桶的有界镜像队列。offer 永不阻塞。
+
+    容量口径：一份镜像副本从入队到被抓包线程记下（或被丢弃/清出）之前，
+    始终占用本轮容量。桶内（``_buckets``）与已出队尚未记下的在途副本
+    （``_inflight``）都计入占用，因此慢处理或暂停都不会让占用超过容量。
+    """
 
     def __init__(self, capacity: int):
         if capacity <= 0:
@@ -105,45 +115,98 @@ class MirrorQueue:
         self.capacity = capacity
         self._lock = threading.Lock()
         self._buckets: dict[int, deque[Mirror]] = {}
+        self._inflight: dict[int, list[Mirror]] = {}
 
     def open_round(self, round_id: int) -> None:
         with self._lock:
             self._buckets[round_id] = deque()
+            self._inflight.pop(round_id, None)
 
     def offer(self, mirror: Mirror) -> bool:
-        """True=入队，False=桶满或轮次已回收被丢弃。"""
+        """True=入队，False=桶满（含在途占用）或轮次已回收被丢弃。"""
         with self._lock:
             bucket = self._buckets.get(mirror.round_id)
             if bucket is None:
                 return False
-            if len(bucket) >= self.capacity:
+            if len(bucket) + len(self._inflight.get(mirror.round_id, ())) \
+                    >= self.capacity:
                 return False
             bucket.append(mirror)
             return True
 
     def pop_round(self, round_id: int, limit: int) -> list[Mirror]:
+        """出队一批：从桶内移到在途列表，占用不释放（记下前仍占容量）。"""
         with self._lock:
             bucket = self._buckets.get(round_id)
             if not bucket:
                 return []
-            return [bucket.popleft() for _ in range(min(limit, len(bucket)))]
+            batch = [bucket.popleft()
+                     for _ in range(min(limit, len(bucket)))]
+            self._inflight.setdefault(round_id, []).extend(batch)
+            return batch
 
     def push_front(self, round_id: int, batch: list[Mirror]) -> None:
-        """把已出队但未记下的副本放回队首（暂停时使用）。"""
+        """把已出队但未记下的副本放回队首（暂停时使用）。
+
+        这些副本本就计入在途占用，放回只是状态迁移，总占用不变，因此
+        不会越过容量；轮次已封存（桶被清出）时副本直接丢弃。
+        """
+        if not batch:
+            return
         with self._lock:
             bucket = self._buckets.get(round_id)
-            if bucket is None or not batch:
+            if bucket is None:
                 return
+            inflight = self._inflight.get(round_id)
+            if inflight is not None:
+                for m in batch:
+                    try:
+                        inflight.remove(m)
+                    except ValueError:
+                        pass
+                if not inflight:
+                    self._inflight.pop(round_id, None)
             bucket.extendleft(reversed(batch))
 
+    def release_inflight(self, round_id: int, batch: list[Mirror]) -> None:
+        """在途副本已完成结算（记下/封存后迟到丢弃），释放其容量占用。"""
+        if not batch:
+            return
+        with self._lock:
+            inflight = self._inflight.get(round_id)
+            if inflight is None:
+                return
+            for m in batch:
+                try:
+                    inflight.remove(m)
+                except ValueError:
+                    pass
+            if not inflight:
+                self._inflight.pop(round_id, None)
+
+    def inflight_round(self, round_id: int) -> list[Mirror]:
+        with self._lock:
+            return list(self._inflight.get(round_id, ()))
+
     def drain_round(self, round_id: int) -> list[Mirror]:
+        """封存清出：桶内副本全部取出；在途副本留给提交路径结算。"""
         with self._lock:
             bucket = self._buckets.pop(round_id, None)
             return list(bucket) if bucket else []
 
     def depth(self, round_id: int) -> int:
+        """已收下但尚未记下的副本数（桶内 + 在途），即网页容量口径。"""
+        with self._lock:
+            return (len(self._buckets.get(round_id, ()))
+                    + len(self._inflight.get(round_id, ())))
+
+    def queued_depth(self, round_id: int) -> int:
         with self._lock:
             return len(self._buckets.get(round_id, ()))
+
+    def inflight_depth(self, round_id: int) -> int:
+        with self._lock:
+            return len(self._inflight.get(round_id, ()))
 
 
 @dataclass
@@ -161,6 +224,8 @@ class Round:
     dropped_full: dict[int, float] = field(default_factory=dict)
     leftover_ids: set[int] = field(default_factory=set)
     leftover_count: int = 0
+    inflight_ids: set[int] = field(default_factory=set)
+    inflight_count: int = 0
     frozen: dict[str, Any] | None = None
 
 
@@ -260,6 +325,12 @@ class CaptureHub:
                 caught_at=now,
                 queue_delay_ms=max(0.0, (now - m.enqueued_at) * 1000.0),
             )
+        # 无论记下还是按在途旧副本拒绝，这批副本都已完成结算，释放占用。
+        by_round: dict[int, list[Mirror]] = {}
+        for m in batch:
+            by_round.setdefault(m.round_id, []).append(m)
+        for rid, items in by_round.items():
+            self.queue.release_inflight(rid, items)
 
     def _note_late_copy_locked(self, round_id: int,
                                business_id: int) -> None:
@@ -378,14 +449,22 @@ class CaptureHub:
         leftovers = self.queue.drain_round(rnd.id)
         rnd.leftover_ids = {m.business_id for m in leftovers}
         rnd.leftover_count = len(leftovers)
+        # 已出队、抓包线程仍在处理的副本：留在在途列表里，等其迟到提交时
+        # 按在途旧副本拒绝；封存快照单独记录，与桶内 leftover 区分。
+        inflight = self.queue.inflight_round(rnd.id)
+        rnd.inflight_ids = {m.business_id for m in inflight}
+        rnd.inflight_count = len(inflight)
         missed = sorted(set(rnd.receipts) - set(rnd.caught))
         reasons = {"queue_full": 0, "leftover_in_queue": 0,
+                   "inflight_not_recorded": 0,
                    "sealed_not_recorded": 0}
         for bid in missed:
             if bid in rnd.dropped_full:
                 reasons["queue_full"] += 1
             elif bid in rnd.leftover_ids:
                 reasons["leftover_in_queue"] += 1
+            elif bid in rnd.inflight_ids:
+                reasons["inflight_not_recorded"] += 1
             else:
                 reasons["sealed_not_recorded"] += 1
         rnd.frozen = {
@@ -402,6 +481,7 @@ class CaptureHub:
             "caught": len(rnd.caught),
             "dropped_full": len(rnd.dropped_full),
             "leftover": rnd.leftover_count,
+            "inflight": rnd.inflight_count,
             "missed_total": len(missed),
             "missed_by_reason": reasons,
             "queue_depth": 0,
@@ -499,6 +579,11 @@ class CaptureHub:
                                  "caught": False, "caught_at": None,
                                  "queue_delay_ms": None,
                                  "reason": "leftover_in_queue"}
+                    elif rnd.sealed and bid in rnd.inflight_ids:
+                        entry = {"round_id": rid, "sealed": True,
+                                 "caught": False, "caught_at": None,
+                                 "queue_delay_ms": None,
+                                 "reason": "inflight_not_recorded"}
                     elif rnd.sealed and bid in rnd.receipts:
                         entry = {"round_id": rid, "sealed": True,
                                  "caught": False, "caught_at": None,
@@ -533,6 +618,8 @@ class CaptureHub:
                     reason = "queue_full"
                 elif rnd.sealed and bid in rnd.leftover_ids:
                     reason = "leftover_in_queue"
+                elif rnd.sealed and bid in rnd.inflight_ids:
+                    reason = "inflight_not_recorded"
                 elif rnd.sealed:
                     reason = "sealed_not_recorded"
                 else:
@@ -553,12 +640,18 @@ class CaptureHub:
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
+            cur_id = self._current.id if self._current else None
             return {
                 "paused": self.paused,
                 "queue_capacity": self.capacity,
-                "queue_depth": (self.queue.depth(self._current.id)
-                                if self._current else 0),
-                "current_round": self._current.id if self._current else None,
+                # 容量口径：桶内 + 已出队未记下（处理中），暂停也不释放。
+                "queue_depth": (self.queue.depth(cur_id)
+                                if cur_id is not None else 0),
+                "queue_queued": (self.queue.queued_depth(cur_id)
+                                 if cur_id is not None else 0),
+                "queue_inflight": (self.queue.inflight_depth(cur_id)
+                                   if cur_id is not None else 0),
+                "current_round": cur_id,
                 "late_copy_drops": self.late_copy_drops,
                 "late_by_round": dict(self.late_by_round),
                 "late_ids_by_round":
@@ -579,6 +672,7 @@ class CaptureHub:
             return dict(rnd.frozen)
         missed = set(rnd.receipts) - set(rnd.caught)
         reasons = {"queue_full": 0, "leftover_in_queue": 0,
+                   "inflight_not_recorded": 0,
                    "sealed_not_recorded": 0}
         for bid in missed:
             if bid in rnd.dropped_full:
@@ -597,9 +691,12 @@ class CaptureHub:
             "caught": len(rnd.caught),
             "dropped_full": len(rnd.dropped_full),
             "leftover": 0,
+            "inflight": self.queue.inflight_depth(rnd.id),
             "missed_total": len(missed),
             "missed_by_reason": reasons,
             "queue_depth": self.queue.depth(rnd.id),
+            "queue_queued": self.queue.queued_depth(rnd.id),
+            "queue_inflight": self.queue.inflight_depth(rnd.id),
         }
 
     # -- 测试辅助 ----------------------------------------------------------
